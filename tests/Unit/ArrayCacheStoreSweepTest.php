@@ -98,6 +98,34 @@ final class ArrayCacheStoreSweepTest extends TestCase
     }
 
     #[Test]
+    public function a_key_rewritten_with_new_tags_is_not_swept_every_64_writes(): void
+    {
+        // One entry, an index that grows by one member a write: the members
+        // stay, their entry exists. Counted from entries alone the interval
+        // stayed 64 and every sweep walked the whole index, 50 sweeps here.
+        $manager = self::arrayManager();
+        $manager->get('boot');
+        $store = (new \ReflectionProperty(CacheManager::class, 'store'))->getValue($manager);
+        self::assertInstanceOf(ArrayCacheStore::class, $store);
+        $sweeps = 0;
+        $store->onSweep(static function () use (&$sweeps): int {
+            $sweeps++;
+
+            return 0;
+        });
+
+        for ($i = 0; $i < 3200; $i++) {
+            $manager->put('dashboard', $i, 60, ["view-$i"]);
+        }
+
+        // The interval grows with what a sweep walks: about doubling, so
+        // log2(3200 / 64) sweeps and some, every one of them paid for.
+        self::assertGreaterThan(0, $sweeps);
+        self::assertLessThanOrEqual(8, $sweeps);
+        self::assertSame(1, $manager->flushTags('view-3199'));
+    }
+
+    #[Test]
     public function a_value_that_writes_the_cache_while_it_is_serialized_keeps_its_tag(): void
     {
         // Its tags are attached before its entry is stored, and its
@@ -157,7 +185,7 @@ final class ArrayCacheStoreSweepTest extends TestCase
         $_ENV['CACHE_SIGNING_KEY'] = 'sweep-test-key';
         try {
             $store = new ArrayCacheStore(new CacheValueSerializer());
-            $store->onSweep(static function (): void {
+            $store->onSweep(static function (): int {
                 throw new \LogicException('listener failed');
             });
             $failing = new FailsAfterWritingExpiredEntries($store, self::key(...), self::entry(...));

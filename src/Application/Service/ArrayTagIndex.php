@@ -121,11 +121,11 @@ final class ArrayTagIndex implements ExternalTagIndexInterface
      * envelope. A tag left with no member is dropped too.
      *
      * @param \Closure(string): bool $exists
-     * @return int how many members were dropped
+     * @return int how many members are left: what the next pass will walk
      */
     public function pruneMembers(\Closure $exists): int
     {
-        $dropped = 0;
+        $left = 0;
         foreach ($this->index as $tagKey => $members) {
             $kept = [];
             foreach ($members as $keyStr) {
@@ -133,7 +133,7 @@ final class ArrayTagIndex implements ExternalTagIndexInterface
                     $kept[] = $keyStr;
                 }
             }
-            $dropped += count($members) - count($kept);
+            $left += count($kept);
             if ($kept === []) {
                 unset($this->index[$tagKey]);
             } elseif (count($kept) !== count($members)) {
@@ -141,7 +141,7 @@ final class ArrayTagIndex implements ExternalTagIndexInterface
             }
         }
 
-        return $dropped;
+        return $left;
     }
 
     public function supportsNamespaceFlush(): bool

@@ -545,9 +545,9 @@ final class CacheManager implements CacheManagerInterface
         );
         // The store's sweep removes expired entries; the index drops their
         // members in the same pass, or it grows with every tagged key ever written.
-        $arrayStore->onSweep(static function () use ($index, $arrayStore): void {
-            $index->pruneMembers(static fn(string $k): bool => $arrayStore->holdsKeyString($k));
-        });
+        $arrayStore->onSweep(static fn(): int => $index->pruneMembers(
+            static fn(string $k): bool => $arrayStore->holdsKeyString($k),
+        ));
 
         return $index;
     }

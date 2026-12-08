@@ -32,7 +32,7 @@ final class ArrayCacheStore implements CacheStoreInterface
     /** Puts under way: a value's own serialization may write the cache again. */
     private int $putDepth = 0;
 
-    /** @var list<\Closure(): void> */
+    /** @var list<\Closure(): int> */
     private array $sweepListeners = [];
 
     public function __construct(
@@ -48,8 +48,9 @@ final class ArrayCacheStore implements CacheStoreInterface
      * An entry that is never read again is otherwise never removed: get()
      * drops an expired entry only when somebody asks for it, and this store
      * lives as long as the worker. So the writes sweep, once the writes since
-     * the last sweep reach the number of entries it left (64 at the least):
-     * a sweep of n entries is paid for by n writes, O(1) per write.
+     * the last sweep reach the number of entries it left, plus the members a
+     * listener will walk (64 at the least): a sweep that walks n is paid for
+     * by n writes, O(1) per write.
      *
      * No cap on live entries: this store also holds add()'s locks, and
      * evicting a live lock would let a second caller in.
@@ -96,9 +97,13 @@ final class ArrayCacheStore implements CacheStoreInterface
 
     /**
      * Called after every sweep. The array tag index listens, to drop the
-     * members whose entry is gone in the same pass.
+     * members whose entry is gone in the same pass. A listener answers what
+     * its next pass will walk, and the next sweep waits that many writes more:
+     * a key rewritten with new tags keeps one entry but grows the index, and
+     * an interval counted from entries alone would walk that index every 64
+     * writes, quadratic in the writes.
      *
-     * @param \Closure(): void $listener
+     * @param \Closure(): int $listener
      */
     public function onSweep(\Closure $listener): void
     {
@@ -123,9 +128,11 @@ final class ArrayCacheStore implements CacheStoreInterface
         $this->writesSinceSweep = 0;
         $this->writesBeforeSweep = max(count($this->store), self::MIN_WRITES_BETWEEN_SWEEPS);
 
+        $nextWalk = 0;
         foreach ($this->sweepListeners as $listener) {
-            $listener();
+            $nextWalk += $listener();
         }
+        $this->writesBeforeSweep = max(count($this->store) + $nextWalk, self::MIN_WRITES_BETWEEN_SWEEPS);
     }
 
     private function drop(string $keyString): void
