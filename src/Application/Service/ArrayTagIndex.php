@@ -45,7 +45,9 @@ final class ArrayTagIndex implements ExternalTagIndexInterface
     /**
      * $ttlSeconds is ignored: this index lives in the process, not in a store
      * that outlives it, so it cannot leak past the worker. Its members are
-     * pruned when a tag is flushed, which is the only growth bound it needs.
+     * pruned when a tag is flushed, and after each sweep of the array store
+     * ({@see pruneMembers()}), so the members of entries that expired under a
+     * tag nobody flushes do not pile up either.
      */
     public function attachWithLifetime(ResolvedCacheKey $key, TagSet $tags, ?int $ttlSeconds): void
     {
@@ -111,6 +113,35 @@ final class ArrayTagIndex implements ExternalTagIndexInterface
         }
 
         return $count;
+    }
+
+    /**
+     * Drop every member whose entry is gone. The array store calls this after
+     * it sweeps expired entries; $exists asks the store without reading an
+     * envelope. A tag left with no member is dropped too.
+     *
+     * @param \Closure(string): bool $exists
+     * @return int how many members are left: what the next pass will walk
+     */
+    public function pruneMembers(\Closure $exists): int
+    {
+        $left = 0;
+        foreach ($this->index as $tagKey => $members) {
+            $kept = [];
+            foreach ($members as $keyStr) {
+                if ($exists($keyStr)) {
+                    $kept[] = $keyStr;
+                }
+            }
+            $left += count($kept);
+            if ($kept === []) {
+                unset($this->index[$tagKey]);
+            } elseif (count($kept) !== count($members)) {
+                $this->index[$tagKey] = $kept;
+            }
+        }
+
+        return $left;
     }
 
     public function supportsNamespaceFlush(): bool

@@ -10,8 +10,30 @@ use Semitexa\Cache\Application\Service\CacheValueSerializer;
 
 final class ArrayCacheStore implements CacheStoreInterface
 {
+    /** Writes between two sweeps at the least, so a small store is not swept on every write. */
+    private const MIN_WRITES_BETWEEN_SWEEPS = 64;
+
     /** @var array<string, string> key => serialized envelope */
     private array $store = [];
+
+    /**
+     * key => the epoch it expires at, for entries that expire. Kept beside the
+     * envelope so a sweep reads no envelope: decoding every entry would make
+     * the sweep cost a serializer call per key.
+     *
+     * @var array<string, int>
+     */
+    private array $expiresAt = [];
+
+    private int $writesSinceSweep = 0;
+
+    private int $writesBeforeSweep = self::MIN_WRITES_BETWEEN_SWEEPS;
+
+    /** Puts under way: a value's own serialization may write the cache again. */
+    private int $putDepth = 0;
+
+    /** @var list<\Closure(): int> */
+    private array $sweepListeners = [];
 
     public function __construct(
         private readonly CacheValueSerializer $serializer,
@@ -22,15 +44,106 @@ final class ArrayCacheStore implements CacheStoreInterface
         return $this->getByString($key->asString());
     }
 
+    /**
+     * An entry that is never read again is otherwise never removed: get()
+     * drops an expired entry only when somebody asks for it, and this store
+     * lives as long as the worker. So the writes sweep, once the writes since
+     * the last sweep reach the number of entries it left, plus the members a
+     * listener will walk (64 at the least): a sweep that walks n is paid for
+     * by n writes, O(1) per write.
+     *
+     * No cap on live entries: this store also holds add()'s locks, and
+     * evicting a live lock would let a second caller in.
+     */
     public function put(ResolvedCacheKey $key, CacheEntry $entry): void
     {
-        $this->store[$key->asString()] = $this->serializer->encode($entry);
+        $keyString = $key->asString();
+        $this->putDepth++;
+        $failure = null;
+        try {
+            // A value whose __serialize() writes the cache puts again from in
+            // here, while this key's tags are attached and its entry is not yet
+            // stored: a sweep then would drop those members as gone. Nested
+            // puts only count; the outermost sweeps, once its entry is in.
+            $this->store[$keyString] = $this->serializer->encode($entry);
+            $expiresAt = $entry->expiresAtEpoch();
+            if ($expiresAt === null) {
+                unset($this->expiresAt[$keyString]);
+            } else {
+                $this->expiresAt[$keyString] = $expiresAt;
+            }
+        } catch (\Throwable $e) {
+            $failure = $e;
+        }
+
+        // On success and on failure alike: a value that throws after its
+        // nested writes still leaves them stored, and they are swept as any
+        // others. The encode's error is the one the caller gets, whatever a
+        // sweep listener throws then.
+        $this->putDepth--;
+        if (++$this->writesSinceSweep >= $this->writesBeforeSweep && $this->putDepth === 0) {
+            try {
+                $this->sweepExpired();
+            } catch (\Throwable $sweepFailure) {
+                if ($failure === null) {
+                    throw $sweepFailure;
+                }
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /**
+     * Called after every sweep. The array tag index listens, to drop the
+     * members whose entry is gone in the same pass. A listener answers what
+     * its next pass will walk, and the next sweep waits that many writes more:
+     * a key rewritten with new tags keeps one entry but grows the index, and
+     * an interval counted from entries alone would walk that index every 64
+     * writes, quadratic in the writes.
+     *
+     * @param \Closure(): int $listener
+     */
+    public function onSweep(\Closure $listener): void
+    {
+        $this->sweepListeners[] = $listener;
+    }
+
+    /** Is an entry stored under this key string, expired or not? No envelope is read. */
+    public function holdsKeyString(string $keyString): bool
+    {
+        return isset($this->store[$keyString]);
+    }
+
+    private function sweepExpired(): void
+    {
+        $now = time();
+        foreach ($this->expiresAt as $keyString => $expiresAt) {
+            if ($now >= $expiresAt) {
+                $this->drop($keyString);
+            }
+        }
+
+        $this->writesSinceSweep = 0;
+        $this->writesBeforeSweep = max(count($this->store), self::MIN_WRITES_BETWEEN_SWEEPS);
+
+        $nextWalk = 0;
+        foreach ($this->sweepListeners as $listener) {
+            $nextWalk += $listener();
+        }
+        $this->writesBeforeSweep = max(count($this->store) + $nextWalk, self::MIN_WRITES_BETWEEN_SWEEPS);
+    }
+
+    private function drop(string $keyString): void
+    {
+        unset($this->store[$keyString], $this->expiresAt[$keyString]);
     }
 
     public function take(ResolvedCacheKey $key): ?CacheEntry
     {
         $entry = $this->get($key);
-        unset($this->store[$key->asString()]);
+        $this->drop($key->asString());
 
         return $entry;
     }
@@ -52,7 +165,7 @@ final class ArrayCacheStore implements CacheStoreInterface
         if ($entry === null || $entry->value !== $expected) {
             return false;
         }
-        unset($this->store[$key->asString()]);
+        $this->drop($key->asString());
 
         return true;
     }
@@ -62,7 +175,7 @@ final class ArrayCacheStore implements CacheStoreInterface
         if (!isset($this->store[$key->asString()])) {
             return false;
         }
-        unset($this->store[$key->asString()]);
+        $this->drop($key->asString());
         return true;
     }
 
@@ -78,7 +191,7 @@ final class ArrayCacheStore implements CacheStoreInterface
             }
             foreach (array_keys($this->store) as $k) {
                 if (str_starts_with($k, $prefix)) {
-                    unset($this->store[$k]);
+                    $this->drop($k);
                     $count++;
                 }
             }
@@ -94,7 +207,7 @@ final class ArrayCacheStore implements CacheStoreInterface
 
     public function deleteByString(string $keyString): void
     {
-        unset($this->store[$keyString]);
+        $this->drop($keyString);
     }
 
     /**
@@ -113,12 +226,12 @@ final class ArrayCacheStore implements CacheStoreInterface
         try {
             $entry = $this->serializer->decode($raw);
         } catch (\Throwable) {
-            unset($this->store[$keyString]);
+            $this->drop($keyString);
             return null;
         }
 
         if ($entry->isExpiredAt(time())) {
-            unset($this->store[$keyString]);
+            $this->drop($keyString);
             return null;
         }
 
