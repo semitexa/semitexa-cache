@@ -121,6 +121,35 @@ final class ArrayCacheStoreSweepTest extends TestCase
         }
     }
 
+    #[Test]
+    public function writes_made_by_a_value_that_then_fails_to_serialize_are_swept(): void
+    {
+        $previous = $_ENV['CACHE_SIGNING_KEY'] ?? null;
+        $_ENV['CACHE_SIGNING_KEY'] = 'sweep-test-key';
+        try {
+            $store = new ArrayCacheStore(new CacheValueSerializer());
+            $failing = new FailsAfterWritingExpiredEntries($store, self::key(...), self::entry(...));
+            for ($attempt = 0; $attempt < 3; $attempt++) {
+                try {
+                    $store->put(self::key("outer-$attempt"), self::entry($failing, ttl: 60));
+                    self::fail('the value was serialized');
+                } catch (\RuntimeException $e) {
+                    self::assertSame('serialization failed after its writes', $e->getMessage(), 'the encode error propagates, not the sweep\'s');
+                }
+            }
+
+            // 300 expired entries written, none read: without a sweep on the
+            // outermost unwind every one of them stayed.
+            self::assertLessThan(64, self::held($store));
+        } finally {
+            if ($previous === null) {
+                unset($_ENV['CACHE_SIGNING_KEY']);
+            } else {
+                $_ENV['CACHE_SIGNING_KEY'] = $previous;
+            }
+        }
+    }
+
     private static function arrayManager(): CacheManager
     {
         $manager = new CacheManager();
@@ -184,6 +213,39 @@ final class WritesCacheWhenSerialized
         }
 
         return ['n' => 1];
+    }
+
+    /** @param array<string, int> $data */
+    public function __unserialize(array $data): void
+    {
+    }
+}
+
+/** Writes 100 expired entries straight to the store while serialized, then fails. */
+final class FailsAfterWritingExpiredEntries
+{
+    private static int $written = 0;
+
+    /**
+     * @param \Closure(string): ResolvedCacheKey $key
+     * @param \Closure(mixed, ?int, int=): CacheEntry $entry
+     */
+    public function __construct(
+        private readonly ArrayCacheStore $store,
+        private readonly \Closure $key,
+        private readonly \Closure $entry,
+    ) {
+    }
+
+    /** @return array<string, int> */
+    public function __serialize(): array
+    {
+        for ($i = 0; $i < 100; $i++) {
+            $n = self::$written++;
+            $this->store->put(($this->key)("nested-$n"), ($this->entry)($n, 1, 10));
+        }
+
+        throw new \RuntimeException('serialization failed after its writes');
     }
 
     /** @param array<string, int> $data */

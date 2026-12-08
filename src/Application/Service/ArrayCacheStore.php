@@ -64,18 +64,20 @@ final class ArrayCacheStore implements CacheStoreInterface
             // stored: a sweep then would drop those members as gone. Nested
             // puts only count; the outermost sweeps, once its entry is in.
             $this->store[$keyString] = $this->serializer->encode($entry);
+            $expiresAt = $entry->expiresAtEpoch();
+            if ($expiresAt === null) {
+                unset($this->expiresAt[$keyString]);
+            } else {
+                $this->expiresAt[$keyString] = $expiresAt;
+            }
         } finally {
+            // Here, not after: a value that throws after its nested writes
+            // still leaves them stored, and they are swept as any others.
+            // A sweep throws nothing, so the encode's error is what propagates.
             $this->putDepth--;
-        }
-        $expiresAt = $entry->expiresAtEpoch();
-        if ($expiresAt === null) {
-            unset($this->expiresAt[$keyString]);
-        } else {
-            $this->expiresAt[$keyString] = $expiresAt;
-        }
-
-        if (++$this->writesSinceSweep >= $this->writesBeforeSweep && $this->putDepth === 0) {
-            $this->sweepExpired();
+            if (++$this->writesSinceSweep >= $this->writesBeforeSweep && $this->putDepth === 0) {
+                $this->sweepExpired();
+            }
         }
     }
 
