@@ -1,0 +1,139 @@
+<?php
+declare(strict_types=1);
+namespace Semitexa\Cache\Tests\Unit;
+
+use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\TestCase;
+use Semitexa\Cache\Application\Service\ArrayCacheStore;
+use Semitexa\Cache\Application\Service\ArrayTagIndex;
+use Semitexa\Cache\Application\Service\CacheManager;
+use Semitexa\Cache\Application\Service\CacheValueSerializer;
+use Semitexa\Cache\Configuration\CacheConfig;
+use Semitexa\Cache\Domain\Enum\CacheScope;
+use Semitexa\Cache\Domain\Model\CacheEntry;
+use Semitexa\Cache\Domain\Model\CacheNamespace;
+use Semitexa\Cache\Domain\Model\ResolvedCacheKey;
+use Semitexa\Cache\Domain\Model\TagSet;
+
+/**
+ * The array store lives as long as the worker, and get() drops an expired
+ * entry only when somebody reads it. Entries written once and never read
+ * again stayed for good: 20000 expired keys plus 20000 live ones held 40000.
+ */
+final class ArrayCacheStoreSweepTest extends TestCase
+{
+    #[Test]
+    public function expired_entries_nobody_reads_are_swept_by_later_writes(): void
+    {
+        $store = new ArrayCacheStore(new CacheValueSerializer());
+
+        for ($i = 0; $i < 20000; $i++) {
+            $store->put(self::key("old-$i"), self::entry("old-$i", ttl: 1, age: 10));
+        }
+        for ($i = 0; $i < 20000; $i++) {
+            $store->put(self::key("new-$i"), self::entry("new-$i", ttl: 60));
+        }
+
+        // The live 20000, and at most the expired writes since the last sweep.
+        self::assertGreaterThanOrEqual(20000, self::held($store));
+        self::assertLessThan(20064, self::held($store));
+        self::assertSame('new-19999', $store->get(self::key('new-19999'))?->value);
+        self::assertSame('new-0', $store->get(self::key('new-0'))?->value);
+    }
+
+    #[Test]
+    public function a_sweep_keeps_live_and_forever_entries(): void
+    {
+        $store = new ArrayCacheStore(new CacheValueSerializer());
+        $store->put(self::key('forever'), self::entry('forever', ttl: null));
+        $store->put(self::key('live'), self::entry('live', ttl: 60));
+        $store->put(self::key('gone'), self::entry('gone', ttl: 1, age: 10));
+        // Rewritten with no TTL: its old expiry is not obeyed.
+        $store->put(self::key('rewritten'), self::entry('rewritten', ttl: 1, age: 10));
+        $store->put(self::key('rewritten'), self::entry('rewritten', ttl: null));
+
+        // 64 writes at the least before the first sweep; these replace one key.
+        for ($i = 0; $i < 64; $i++) {
+            $store->put(self::key('filler'), self::entry($i, ttl: 60));
+        }
+
+        self::assertSame(4, self::held($store));
+        self::assertFalse($store->holdsKeyString(self::key('gone')->asString()));
+        self::assertSame('forever', $store->get(self::key('forever'))?->value);
+        self::assertSame('live', $store->get(self::key('live'))?->value);
+        self::assertSame('rewritten', $store->get(self::key('rewritten'))?->value);
+    }
+
+    #[Test]
+    public function the_tag_index_of_a_manager_drops_members_of_swept_entries(): void
+    {
+        $manager = new CacheManager();
+        (new \ReflectionProperty(CacheManager::class, 'config'))->setValue($manager, new CacheConfig(
+            driver: 'array', prefix: 'semitexa', app: 'test-app', env: 'test', defaultTtl: 300, allowForever: false,
+            tagsEnabled: true, redisHost: '127.0.0.1', redisPort: 6379, redisScheme: 'tcp', redisPassword: null,
+        ));
+        $manager->get('boot');
+        $store = (new \ReflectionProperty(CacheManager::class, 'store'))->getValue($manager);
+        $index = (new \ReflectionProperty(CacheManager::class, 'tagIndex'))->getValue($manager);
+        self::assertInstanceOf(ArrayCacheStore::class, $store);
+        self::assertInstanceOf(ArrayTagIndex::class, $index);
+
+        // Tagged entries that expired: written straight to the pair the manager
+        // built, since an entry written through it now would not expire in a test.
+        for ($i = 0; $i < 100; $i++) {
+            $key = self::key("tagged-$i");
+            $store->put($key, self::entry("tagged-$i", ttl: 1, age: 10, tags: ['menu']));
+            $index->attach($key, new TagSet(['menu']));
+        }
+        $manager->put('live', 'v', 60, ['menu']);
+
+        for ($i = 0; $i < 200; $i++) {
+            $manager->put("filler-$i", $i, 60);
+        }
+
+        $members = (new \ReflectionProperty(ArrayTagIndex::class, 'index'))->getValue($index);
+        self::assertIsArray($members);
+        self::assertCount(1, $members, 'one tag left');
+        $left = array_values($members)[0];
+        self::assertIsArray($left);
+        self::assertCount(1, $left, 'only the live tagged entry is left');
+        self::assertSame(1, $manager->flushTags('menu'));
+        self::assertNull($manager->get('live'));
+    }
+
+    /** Entries the store holds, expired ones not yet swept included. */
+    private static function held(ArrayCacheStore $store): int
+    {
+        $held = (new \ReflectionProperty(ArrayCacheStore::class, 'store'))->getValue($store);
+        self::assertIsArray($held);
+
+        return count($held);
+    }
+
+    private static function key(string $key): ResolvedCacheKey
+    {
+        return new ResolvedCacheKey(
+            namespace: new CacheNamespace(
+                prefix: 'semitexa',
+                app: 'test-app',
+                environment: 'test',
+                scope: CacheScope::Tenant,
+                tenantKey: 'tenant:default',
+                namespace: '',
+            ),
+            key: $key,
+        );
+    }
+
+    /** @param list<string> $tags */
+    private static function entry(mixed $value, ?int $ttl, int $age = 0, array $tags = []): CacheEntry
+    {
+        return new CacheEntry(
+            value: $value,
+            createdAtEpoch: time() - $age,
+            ttlSeconds: $ttl,
+            format: 'json',
+            tags: new TagSet($tags),
+        );
+    }
+}

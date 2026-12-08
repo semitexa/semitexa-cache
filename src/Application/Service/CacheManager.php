@@ -539,10 +539,17 @@ final class CacheManager implements CacheManagerInterface
                 get_debug_type($arrayStore),
             ));
         }
-        return new ArrayTagIndex(
+        $index = new ArrayTagIndex(
             deleteByString: static fn(string $k) => $arrayStore->deleteByString($k),
             tagsOfKey: static fn(string $k) => $arrayStore->getByString($k)?->tags,
         );
+        // The store's sweep removes expired entries; the index drops their
+        // members in the same pass, or it grows with every tagged key ever written.
+        $arrayStore->onSweep(static function () use ($index, $arrayStore): void {
+            $index->pruneMembers(static fn(string $k): bool => $arrayStore->holdsKeyString($k));
+        });
+
+        return $index;
     }
 
 }
