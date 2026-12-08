@@ -67,11 +67,7 @@ final class ArrayCacheStoreSweepTest extends TestCase
     #[Test]
     public function the_tag_index_of_a_manager_drops_members_of_swept_entries(): void
     {
-        $manager = new CacheManager();
-        (new \ReflectionProperty(CacheManager::class, 'config'))->setValue($manager, new CacheConfig(
-            driver: 'array', prefix: 'semitexa', app: 'test-app', env: 'test', defaultTtl: 300, allowForever: false,
-            tagsEnabled: true, redisHost: '127.0.0.1', redisPort: 6379, redisScheme: 'tcp', redisPassword: null,
-        ));
+        $manager = self::arrayManager();
         $manager->get('boot');
         $store = (new \ReflectionProperty(CacheManager::class, 'store'))->getValue($manager);
         $index = (new \ReflectionProperty(CacheManager::class, 'tagIndex'))->getValue($manager);
@@ -99,6 +95,41 @@ final class ArrayCacheStoreSweepTest extends TestCase
         self::assertCount(1, $left, 'only the live tagged entry is left');
         self::assertSame(1, $manager->flushTags('menu'));
         self::assertNull($manager->get('live'));
+    }
+
+    #[Test]
+    public function a_value_that_writes_the_cache_while_it_is_serialized_keeps_its_tag(): void
+    {
+        // Its tags are attached before its entry is stored, and its
+        // __serialize() writes the cache in between: a sweep run by one of
+        // those writes saw the key as gone and dropped its member.
+        $previous = $_ENV['CACHE_SIGNING_KEY'] ?? null;
+        $_ENV['CACHE_SIGNING_KEY'] = 'sweep-test-key';
+        try {
+            $manager = self::arrayManager();
+            $value = new WritesCacheWhenSerialized($manager);
+            $manager->put('outer', $value, 60, ['menu']);
+
+            self::assertSame(1, $manager->flushTags('menu'), 'the tag still names the entry');
+            self::assertNull($manager->get('outer'));
+        } finally {
+            if ($previous === null) {
+                unset($_ENV['CACHE_SIGNING_KEY']);
+            } else {
+                $_ENV['CACHE_SIGNING_KEY'] = $previous;
+            }
+        }
+    }
+
+    private static function arrayManager(): CacheManager
+    {
+        $manager = new CacheManager();
+        (new \ReflectionProperty(CacheManager::class, 'config'))->setValue($manager, new CacheConfig(
+            driver: 'array', prefix: 'semitexa', app: 'test-app', env: 'test', defaultTtl: 300, allowForever: false,
+            tagsEnabled: true, redisHost: '127.0.0.1', redisPort: 6379, redisScheme: 'tcp', redisPassword: null,
+        ));
+
+        return $manager;
     }
 
     /** Entries the store holds, expired ones not yet swept included. */
@@ -135,5 +166,28 @@ final class ArrayCacheStoreSweepTest extends TestCase
             format: 'json',
             tags: new TagSet($tags),
         );
+    }
+}
+
+/** Writes 100 keys through the manager while it is serialized: enough to run a sweep. */
+final class WritesCacheWhenSerialized
+{
+    public function __construct(private readonly CacheManager $manager)
+    {
+    }
+
+    /** @return array<string, int> */
+    public function __serialize(): array
+    {
+        for ($i = 0; $i < 100; $i++) {
+            $this->manager->put("nested-$i", $i, 60);
+        }
+
+        return ['n' => 1];
+    }
+
+    /** @param array<string, int> $data */
+    public function __unserialize(array $data): void
+    {
     }
 }

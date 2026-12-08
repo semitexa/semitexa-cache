@@ -29,6 +29,9 @@ final class ArrayCacheStore implements CacheStoreInterface
 
     private int $writesBeforeSweep = self::MIN_WRITES_BETWEEN_SWEEPS;
 
+    /** Puts under way: a value's own serialization may write the cache again. */
+    private int $putDepth = 0;
+
     /** @var list<\Closure(): void> */
     private array $sweepListeners = [];
 
@@ -54,7 +57,16 @@ final class ArrayCacheStore implements CacheStoreInterface
     public function put(ResolvedCacheKey $key, CacheEntry $entry): void
     {
         $keyString = $key->asString();
-        $this->store[$keyString] = $this->serializer->encode($entry);
+        $this->putDepth++;
+        try {
+            // A value whose __serialize() writes the cache puts again from in
+            // here, while this key's tags are attached and its entry is not yet
+            // stored: a sweep then would drop those members as gone. Nested
+            // puts only count; the outermost sweeps, once its entry is in.
+            $this->store[$keyString] = $this->serializer->encode($entry);
+        } finally {
+            $this->putDepth--;
+        }
         $expiresAt = $entry->expiresAtEpoch();
         if ($expiresAt === null) {
             unset($this->expiresAt[$keyString]);
@@ -62,7 +74,7 @@ final class ArrayCacheStore implements CacheStoreInterface
             $this->expiresAt[$keyString] = $expiresAt;
         }
 
-        if (++$this->writesSinceSweep >= $this->writesBeforeSweep) {
+        if (++$this->writesSinceSweep >= $this->writesBeforeSweep && $this->putDepth === 0) {
             $this->sweepExpired();
         }
     }
