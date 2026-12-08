@@ -150,6 +150,38 @@ final class ArrayCacheStoreSweepTest extends TestCase
         }
     }
 
+    #[Test]
+    public function a_throwing_sweep_listener_does_not_hide_the_serialization_error(): void
+    {
+        $previous = $_ENV['CACHE_SIGNING_KEY'] ?? null;
+        $_ENV['CACHE_SIGNING_KEY'] = 'sweep-test-key';
+        try {
+            $store = new ArrayCacheStore(new CacheValueSerializer());
+            $store->onSweep(static function (): void {
+                throw new \LogicException('listener failed');
+            });
+            $failing = new FailsAfterWritingExpiredEntries($store, self::key(...), self::entry(...));
+            try {
+                $store->put(self::key('outer'), self::entry($failing, ttl: 60));
+                self::fail('the value was serialized');
+            } catch (\RuntimeException $e) {
+                self::assertSame('serialization failed after its writes', $e->getMessage());
+            }
+
+            // With nothing else failing, the listener's error is not swallowed.
+            $this->expectExceptionMessage('listener failed');
+            for ($i = 0; $i < 200; $i++) {
+                $store->put(self::key("plain-$i"), self::entry($i, ttl: 60));
+            }
+        } finally {
+            if ($previous === null) {
+                unset($_ENV['CACHE_SIGNING_KEY']);
+            } else {
+                $_ENV['CACHE_SIGNING_KEY'] = $previous;
+            }
+        }
+    }
+
     private static function arrayManager(): CacheManager
     {
         $manager = new CacheManager();

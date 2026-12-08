@@ -58,6 +58,7 @@ final class ArrayCacheStore implements CacheStoreInterface
     {
         $keyString = $key->asString();
         $this->putDepth++;
+        $failure = null;
         try {
             // A value whose __serialize() writes the cache puts again from in
             // here, while this key's tags are attached and its entry is not yet
@@ -70,14 +71,26 @@ final class ArrayCacheStore implements CacheStoreInterface
             } else {
                 $this->expiresAt[$keyString] = $expiresAt;
             }
-        } finally {
-            // Here, not after: a value that throws after its nested writes
-            // still leaves them stored, and they are swept as any others.
-            // A sweep throws nothing, so the encode's error is what propagates.
-            $this->putDepth--;
-            if (++$this->writesSinceSweep >= $this->writesBeforeSweep && $this->putDepth === 0) {
+        } catch (\Throwable $e) {
+            $failure = $e;
+        }
+
+        // On success and on failure alike: a value that throws after its
+        // nested writes still leaves them stored, and they are swept as any
+        // others. The encode's error is the one the caller gets, whatever a
+        // sweep listener throws then.
+        $this->putDepth--;
+        if (++$this->writesSinceSweep >= $this->writesBeforeSweep && $this->putDepth === 0) {
+            try {
                 $this->sweepExpired();
+            } catch (\Throwable $sweepFailure) {
+                if ($failure === null) {
+                    throw $sweepFailure;
+                }
             }
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
