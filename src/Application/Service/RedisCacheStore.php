@@ -4,6 +4,8 @@ namespace Semitexa\Cache\Application\Service;
 
 use Predis\ClientInterface;
 use Predis\Connection\ConnectionException;
+use Predis\Connection\Resource\Exception\StreamInitException;
+use Predis\TimeoutException;
 use Semitexa\Cache\Configuration\CacheConfig;
 use Semitexa\Cache\Domain\Contract\CacheStoreInterface;
 use Semitexa\Cache\Domain\Model\CacheEntry;
@@ -76,7 +78,7 @@ final class RedisCacheStore implements CacheStoreInterface
     {
         try {
             return $this->read($key);
-        } catch (ConnectionException | RedisUnavailableException $e) {
+        } catch (ConnectionException | TimeoutException | StreamInitException | RedisUnavailableException $e) {
             self::reportUnreachable($e, 'get');
 
             return null;
@@ -121,7 +123,7 @@ final class RedisCacheStore implements CacheStoreInterface
                     $redis->set($key->asString(), $raw);
                 }
             });
-        } catch (ConnectionException | RedisUnavailableException $e) {
+        } catch (ConnectionException | TimeoutException | StreamInitException | RedisUnavailableException $e) {
             self::reportUnreachable($e, 'put');
         }
     }
@@ -152,7 +154,7 @@ final class RedisCacheStore implements CacheStoreInterface
     {
         try {
             $raw = $this->withConnection(static fn (ClientInterface $redis): mixed => $redis->eval(self::TAKE, 1, $key->asString()));
-        } catch (ConnectionException | RedisUnavailableException $e) {
+        } catch (ConnectionException | TimeoutException | StreamInitException | RedisUnavailableException $e) {
             self::reportUnreachable($e, 'take');
 
             return null;
@@ -189,7 +191,7 @@ final class RedisCacheStore implements CacheStoreInterface
 
                 return $redis->set($key->asString(), $raw, 'PX', max(1, $ms), 'NX');
             });
-        } catch (ConnectionException | RedisUnavailableException $e) {
+        } catch (ConnectionException | TimeoutException | StreamInitException | RedisUnavailableException $e) {
             self::reportUnreachable($e, 'add');
 
             return false;
@@ -232,7 +234,7 @@ final class RedisCacheStore implements CacheStoreInterface
 
                 return (int) $redis->eval(self::FORGET_IF_UNCHANGED, 1, $key->asString(), $raw) > 0;
             });
-        } catch (ConnectionException | RedisUnavailableException $e) {
+        } catch (ConnectionException | TimeoutException | StreamInitException | RedisUnavailableException $e) {
             self::reportUnreachable($e, 'forgetIf');
 
             return false;

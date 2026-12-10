@@ -3,6 +3,8 @@ declare(strict_types=1);
 namespace Semitexa\Cache\Application\Service;
 
 use Predis\Connection\ConnectionException;
+use Predis\Connection\Resource\Exception\StreamInitException;
+use Predis\TimeoutException;
 use Semitexa\Cache\Configuration\CacheConfig;
 use Semitexa\Cache\Domain\Contract\CacheManagerInterface;
 use Semitexa\Cache\Domain\Contract\CacheNamespaceResolverInterface;
@@ -237,14 +239,14 @@ final class CacheManager implements CacheManagerInterface
                 } else {
                     $this->tagIndex->attach($resolved, $tagSet);
                 }
-            } catch (ConnectionException | RedisUnavailableException $e) {
+            } catch (ConnectionException | TimeoutException | StreamInitException | RedisUnavailableException $e) {
                 // The tag index is away (Redis down): the entry is not
                 // written, and the value the key held before goes, so a
                 // reader does not get it in place of the one written now. An
                 // outage does not fail the caller's request over a cache write.
                 try {
                     $this->store->forget($resolved);
-                } catch (ConnectionException | RedisUnavailableException) {
+                } catch (ConnectionException | TimeoutException | StreamInitException | RedisUnavailableException) {
                     // Left in place, the older value is still known to the
                     // tags it was written with: a flush of them clears it.
                 }
