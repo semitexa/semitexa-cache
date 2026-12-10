@@ -7,7 +7,7 @@ namespace Semitexa\Cache\Tests\Unit;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Predis\Client;
-use Predis\Connection\ConnectionException;
+use Predis\Connection\Resource\Exception\StreamInitException;
 use Semitexa\Cache\Application\Service\CacheValueSerializer;
 use Semitexa\Cache\Application\Service\RedisCacheStore;
 use Semitexa\Cache\Domain\Enum\CacheScope;
@@ -36,7 +36,8 @@ final class RedisCacheStoreOutageTest extends TestCase
     #[Test]
     public function forget_still_reports_the_outage(): void
     {
-        $this->expectException(ConnectionException::class);
+        // Predis 3: a refused connect is a StreamInitException, not a ConnectionException.
+        $this->expectException(StreamInitException::class);
 
         $this->unreachableStore()->forget($this->key());
     }
