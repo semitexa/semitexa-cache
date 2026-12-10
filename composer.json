@@ -11,7 +11,7 @@
     ],
     "require": {
         "php": "^8.4",
-        "semitexa/core": ">=2026.11.05.0439 || dev-master",
+        "semitexa/core": ">=2026.12.10.1734 || dev-master",
         "predis/predis": "^3.7.1"
     },
     "require-dev": {
@@ -37,7 +37,7 @@
     "extra": {
         "semitexa": {
             "floors": {
-                "semitexa/core": "next"
+                "semitexa/core": "2026.12.10.1734"
             }
         }
     }
