@@ -248,7 +248,7 @@ final class CacheValueSerializer
         // A callback the application set first (a class loader of its own) gets its
         // chance before anything is refused, in a cache read or not.
         $previous = self::$previousCallback;
-        if ($previous !== '' && is_callable($previous)) {
+        if ($previous !== '' && $previous !== self::class . '::refuseMissingClass' && is_callable($previous)) {
             $previous($class);
             if (class_exists($class, false)) {
                 return;
