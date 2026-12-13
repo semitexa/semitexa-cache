@@ -5,7 +5,7 @@ Changes to `semitexa/cache` that a consuming application can notice. Sections ar
 next release tag. This file is machine-read by `update:changelog` and the OS
 "What's new" surface — keep entries short and operator-facing.
 
-## Unreleased
+## 2026.12.13.1727 — 2026-12-13
 
 ### Fixed
 
