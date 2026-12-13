@@ -218,15 +218,37 @@ final class CacheValueSerializer
         return $value;
     }
 
+    /** How deep and how much of a value graph decode() inspects before it gives up on the entry. */
+    private const INSPECT_DEPTH = 512;
+
+    /** Arrays and objects visited; scalars are leaves and cost nothing here. */
+    private const INSPECT_NODES = 1_000_000;
+
     /**
      * The first class in the value graph that did not load, or null.
      *
-     * @param \SplObjectStorage<object, null>|null $seen
+     * A graph it cannot finish inspecting (deeper than INSPECT_DEPTH, or more
+     * than INSPECT_NODES visits: arrays referencing themselves twice double the
+     * walk at every level) is no clean value: it throws, and the store answers a
+     * miss.
      */
-    private static function missingClass(mixed $value, ?\SplObjectStorage $seen = null, int $depth = 0): ?string
+    private static function missingClass(mixed $value): ?string
     {
-        if ($depth > 512) {
+        /** @var \SplObjectStorage<object, null> $seen */
+        $seen = new \SplObjectStorage();
+        $budget = self::INSPECT_NODES;
+
+        return self::walk($value, $seen, 0, $budget);
+    }
+
+    /** @param \SplObjectStorage<object, null> $seen */
+    private static function walk(mixed $value, \SplObjectStorage $seen, int $depth, int &$budget): ?string
+    {
+        if (!is_array($value) && !is_object($value)) {
             return null;
+        }
+        if (--$budget < 0 || $depth > self::INSPECT_DEPTH) {
+            throw new CacheSerializationException('Cached value is too deep or too large to inspect for classes that no longer load.');
         }
         if ($value instanceof \__PHP_Incomplete_Class) {
             $name = ((array) $value)['__PHP_Incomplete_Class_Name'] ?? null;
@@ -234,17 +256,19 @@ final class CacheValueSerializer
             return is_string($name) ? $name : '(unknown)';
         }
         if (is_object($value)) {
-            $seen ??= new \SplObjectStorage();
             if ($seen->contains($value)) {
                 return null;
             }
             $seen->attach($value);
-            // The array cast reaches private and protected properties too.
-            $value = (array) $value;
+            // The array cast reaches private and protected properties; the SPL
+            // containers keep their contents out of it, so read those as well.
+            $items = [(array) $value, self::containerContents($value)];
+        } else {
+            $items = [$value];
         }
-        if (is_array($value)) {
-            foreach ($value as $item) {
-                $missing = self::missingClass($item, $seen, $depth + 1);
+        foreach ($items as $list) {
+            foreach ($list as $item) {
+                $missing = self::walk($item, $seen, $depth + 1, $budget);
                 if ($missing !== null) {
                     return $missing;
                 }
@@ -252,5 +276,41 @@ final class CacheValueSerializer
         }
 
         return null;
+    }
+
+    /**
+     * What a built-in container holds outside its properties. Read from a
+     * clone where iterating would consume it (heaps, a queue in delete mode).
+     *
+     * @return list<mixed>
+     */
+    private static function containerContents(object $value): array
+    {
+        $out = [];
+        if ($value instanceof \SplObjectStorage) {
+            foreach ($value as $index => $object) {
+                $out[] = $object;
+                $out[] = $value->getInfo();
+            }
+
+            return $out;
+        }
+        if ($value instanceof \ArrayObject || $value instanceof \ArrayIterator) {
+            return array_values($value->getArrayCopy());
+        }
+        if ($value instanceof \SplFixedArray) {
+            return array_values($value->toArray());
+        }
+        if ($value instanceof \SplDoublyLinkedList || $value instanceof \SplHeap || $value instanceof \SplPriorityQueue) {
+            $copy = clone $value;
+            if ($copy instanceof \SplPriorityQueue) {
+                $copy->setExtractFlags(\SplPriorityQueue::EXTR_BOTH);
+            }
+            foreach ($copy as $item) {
+                $out[] = $item;
+            }
+        }
+
+        return $out;
     }
 }

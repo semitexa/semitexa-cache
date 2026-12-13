@@ -63,11 +63,75 @@ final class CacheValueSerializerMissingClassTest extends TestCase
         self::assertSame([], $property->getValue($store));
     }
 
+    /** @return iterable<string, array{object}> */
+    public static function containers(): iterable
+    {
+        $storage = new \SplObjectStorage();
+        $storage->attach(new MissingClassHolder('PLACEHOLDER'));
+        yield 'SplObjectStorage' => [$storage];
+        $list = new \SplDoublyLinkedList();
+        $list->push(new MissingClassHolder('PLACEHOLDER'));
+        yield 'SplDoublyLinkedList' => [$list];
+        $queue = new \SplQueue();
+        $queue->setIteratorMode(\SplDoublyLinkedList::IT_MODE_DELETE);
+        $queue->enqueue(new MissingClassHolder('PLACEHOLDER'));
+        yield 'SplQueue in delete mode' => [$queue];
+        yield 'ArrayObject' => [new \ArrayObject([new MissingClassHolder('PLACEHOLDER')])];
+        $fixed = new \SplFixedArray(1);
+        $fixed[0] = new MissingClassHolder('PLACEHOLDER');
+        yield 'SplFixedArray' => [$fixed];
+    }
+
+    /** SPL containers keep their contents out of the array cast; they are read too. */
+    #[Test]
+    #[\PHPUnit\Framework\Attributes\DataProvider('containers')]
+    public function a_missing_class_inside_a_built_in_container_is_found(object $container): void
+    {
+        $serialized = str_replace('s:11:"PLACEHOLDER";', 'O:17:"Gone\\RemovedValue":0:{}', serialize($container));
+
+        $this->expectException(CacheSerializationException::class);
+        $this->expectExceptionMessage('Gone\\RemovedValue');
+        (new CacheValueSerializer(signingKey: self::KEY))->decode($this->entryHolding($serialized));
+    }
+
+    /** A graph it cannot finish inspecting is no clean value: a miss, never a hit with a hidden missing class. */
+    #[Test]
+    public function a_value_too_deep_to_inspect_is_undecodable(): void
+    {
+        $serialized = str_repeat('a:1:{i:0;', 600) . 'O:17:"Gone\\RemovedValue":0:{}' . str_repeat('}', 600);
+        self::assertNotFalse(@unserialize($serialized), 'within unserialize()\'s own depth limit');
+
+        $this->expectException(CacheSerializationException::class);
+        (new CacheValueSerializer(signingKey: self::KEY))->decode($this->entryHolding($serialized));
+    }
+
+    /** Two references to itself double the walk at every level: the inspection budget ends it. */
+    #[Test]
+    public function an_array_referencing_itself_twice_ends_within_the_budget(): void
+    {
+        $value = [];
+        $value[0] = &$value;
+        $value[1] = &$value;
+        $serializer = new CacheValueSerializer(signingKey: self::KEY);
+        $raw = $serializer->encode(new CacheEntry(value: [new \stdClass(), $value], createdAtEpoch: time(), ttlSeconds: 60, format: 'php', tags: new TagSet([])));
+
+        $started = microtime(true);
+        try {
+            $serializer->decode($raw);
+            self::fail('a graph it cannot finish inspecting is undecodable');
+        } catch (CacheSerializationException $e) {
+            self::assertStringContainsString('too deep or too large', $e->getMessage());
+        }
+        self::assertLessThan(10.0, microtime(true) - $started);
+    }
+
     #[Test]
     public function objects_whose_classes_load_still_round_trip(): void
     {
         $serializer = new CacheValueSerializer(signingKey: self::KEY);
-        $entry = new CacheEntry(value: ['at' => new \DateTimeImmutable('2026-01-01'), 'box' => new \ArrayObject([1, 2])], createdAtEpoch: time(), ttlSeconds: 60, format: 'php', tags: new TagSet([]));
+        $storage = new \SplObjectStorage();
+        $storage->attach(new \stdClass(), 'info');
+        $entry = new CacheEntry(value: ['at' => new \DateTimeImmutable('2026-01-01'), 'box' => new \ArrayObject([1, 2]), 'storage' => $storage], createdAtEpoch: time(), ttlSeconds: 60, format: 'php', tags: new TagSet([]));
 
         $value = $serializer->decode($serializer->encode($entry))->value;
 
@@ -75,6 +139,8 @@ final class CacheValueSerializerMissingClassTest extends TestCase
         self::assertInstanceOf(\DateTimeImmutable::class, $value['at']);
         self::assertInstanceOf(\ArrayObject::class, $value['box']);
         self::assertSame([1, 2], $value['box']->getArrayCopy());
+        self::assertInstanceOf(\SplObjectStorage::class, $value['storage']);
+        self::assertCount(1, $value['storage']);
     }
 
     /** The envelope the serializer writes, signed, around raw serialized PHP. */
