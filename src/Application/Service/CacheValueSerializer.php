@@ -31,8 +31,10 @@ final class CacheValueSerializer
     /** The unserialize_callback_func that was set before the first read in flight. */
     private static string $previousCallback = '';
 
-    /** @var array<int, int> coroutine id => its reads in flight */
-    private static array $readers = [];
+    /** This process's reads in flight outside any coroutine; inside one, the depth lives in its context. */
+    private static int $readsOutsideCoroutines = 0;
+
+    private const CONTEXT_KEY = 'semitexa.cache.signed_reads';
 
     public function __construct(?string $signingKey = null)
     {
@@ -221,18 +223,15 @@ final class CacheValueSerializer
         // taken on the first read in flight and given back on the last (two
         // overlapping reads restoring in the wrong order left it set for good), and
         // the callback refuses only for a coroutine that is inside one of these reads.
-        $cid = self::coroutineId();
         if (self::$readsInFlight++ === 0) {
             $previous = ini_set('unserialize_callback_func', self::class . '::refuseMissingClass');
             self::$previousCallback = is_string($previous) ? $previous : '';
         }
-        self::$readers[$cid] = (self::$readers[$cid] ?? 0) + 1;
+        self::addReadDepth(1);
         try {
             return unserialize($raw);
         } finally {
-            if (--self::$readers[$cid] === 0) {
-                unset(self::$readers[$cid]);
-            }
+            self::addReadDepth(-1);
             if (--self::$readsInFlight === 0) {
                 ini_set('unserialize_callback_func', self::$previousCallback);
                 self::$previousCallback = '';
@@ -246,15 +245,19 @@ final class CacheValueSerializer
      */
     public static function refuseMissingClass(string $class): void
     {
-        // Someone else's unserialize() while a cache read is in flight: behave as if
-        // the setting were still theirs. A previous callback runs; with none, PHP
-        // goes on to build __PHP_Incomplete_Class as it would have.
-        if (!isset(self::$readers[self::coroutineId()])) {
-            $previous = self::$previousCallback;
-            if ($previous !== '' && is_callable($previous)) {
-                $previous($class);
+        // A callback the application set first (a class loader of its own) gets its
+        // chance before anything is refused, in a cache read or not.
+        $previous = self::$previousCallback;
+        if ($previous !== '' && is_callable($previous)) {
+            $previous($class);
+            if (class_exists($class, false)) {
+                return;
             }
-
+        }
+        // Someone else's unserialize() while a cache read is in flight: PHP goes on
+        // to build __PHP_Incomplete_Class as it would have (with its own warning
+        // that the callback did not define the class).
+        if (self::readDepth() === 0) {
             return;
         }
         // Said once per class per worker, not per read.
@@ -266,10 +269,37 @@ final class CacheValueSerializer
         throw new CacheSerializationException(sprintf('Cached value holds an object of class %s, which no longer loads.', $class));
     }
 
-    private static function coroutineId(): int
+    /** How many signed reads the current coroutine (or, outside one, the process) is inside. */
+    private static function readDepth(): int
     {
-        $cid = class_exists(\Swoole\Coroutine::class, false) ? \Swoole\Coroutine::getCid() : -1;
+        $context = self::coroutineContext();
+        if ($context === null) {
+            return self::$readsOutsideCoroutines;
+        }
+        $depth = $context[self::CONTEXT_KEY] ?? 0;
 
-        return is_int($cid) ? $cid : -1;
+        return is_int($depth) ? $depth : 0;
+    }
+
+    private static function addReadDepth(int $delta): void
+    {
+        $context = self::coroutineContext();
+        if ($context === null) {
+            self::$readsOutsideCoroutines += $delta;
+
+            return;
+        }
+        $context[self::CONTEXT_KEY] = self::readDepth() + $delta;
+    }
+
+    /** @return \ArrayAccess<string, mixed>|null the current coroutine's context, or null outside a coroutine */
+    private static function coroutineContext(): ?\ArrayAccess
+    {
+        if (!class_exists(\Swoole\Coroutine::class, false) || \Swoole\Coroutine::getCid() < 0) {
+            return null;
+        }
+        $context = \Swoole\Coroutine::getContext();
+
+        return $context instanceof \ArrayAccess ? $context : null;
     }
 }

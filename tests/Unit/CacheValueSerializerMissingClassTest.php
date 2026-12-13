@@ -192,6 +192,7 @@ final class CacheValueSerializerMissingClassTest extends TestCase
         $raw = $this->entryHolding(serialize(new SleepyWakeup()));
         $missing = $this->entryHolding('O:17:"Gone\\RemovedValue":0:{}');
         $seen = [];
+        $settingBefore = ini_get('unserialize_callback_func');
 
         \Swoole\Coroutine\run(function () use ($serializer, $raw, $missing, &$seen): void {
             \Swoole\Coroutine::create(function () use ($serializer, $raw, &$seen): void {
@@ -219,7 +220,20 @@ final class CacheValueSerializerMissingClassTest extends TestCase
         self::assertSame(SleepyWakeup::class, $seen['b'] ?? null);
         self::assertSame('__PHP_Incomplete_Class', $seen['foreign'] ?? null, 'not the cache\'s exception');
         self::assertSame('miss', $seen['cache_miss'] ?? null);
-        self::assertSame('', ini_get('unserialize_callback_func'), 'the setting is given back once the last read ends');
+        self::assertSame($settingBefore, ini_get('unserialize_callback_func'), 'the setting is given back once the last read ends');
+    }
+
+    /** An application's own unserialize_callback_func may load the class: it runs before anything is refused. */
+    #[Test]
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    public function a_class_loader_set_as_the_previous_callback_gets_its_chance(): void
+    {
+        ini_set('unserialize_callback_func', LateClassLoader::class . '::load');
+        $value = (new CacheValueSerializer(signingKey: self::KEY))->decode($this->entryHolding('O:15:"Late\\LoadedLate":0:{}'))->value;
+
+        self::assertIsObject($value);
+        self::assertSame('Late\\LoadedLate', $value::class);
+        self::assertSame(LateClassLoader::class . '::load', ini_get('unserialize_callback_func'));
     }
 
     #[Test]
@@ -306,5 +320,16 @@ final class SleepyWakeup
     {
         usleep(50000);
         $this->woken++;
+    }
+}
+
+/** An application's unserialize_callback_func that defines the class it is asked for. */
+final class LateClassLoader
+{
+    public static function load(string $class): void
+    {
+        if ($class === 'Late\\LoadedLate' && !class_exists($class, false)) {
+            eval('namespace Late; final class LoadedLate {}');
+        }
     }
 }
