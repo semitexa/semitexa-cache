@@ -5,6 +5,7 @@ namespace Semitexa\Cache\Application\Service;
 use Semitexa\Cache\Exception\CacheSerializationException;
 use Semitexa\Cache\Domain\Model\CacheEntry;
 use Semitexa\Cache\Domain\Model\TagSet;
+use Semitexa\Core\Log\StaticLoggerBridge;
 
 /**
  * Serializes and deserializes cache entries.
@@ -20,6 +21,20 @@ use Semitexa\Cache\Domain\Model\TagSet;
 final class CacheValueSerializer
 {
     private ?string $signingKey;
+
+    /** @var array<string, true> classes already reported missing in this worker */
+    private static array $warnedMissing = [];
+
+    /** Signed reads inside unserialize() right now, across coroutines of this worker. */
+    private static int $readsInFlight = 0;
+
+    /** The unserialize_callback_func that was set before the first read in flight. */
+    private static string $previousCallback = '';
+
+    /** This process's reads in flight outside any coroutine; inside one, the depth lives in its context. */
+    private static int $readsOutsideCoroutines = 0;
+
+    private const CONTEXT_KEY = 'semitexa.cache.signed_reads';
 
     public function __construct(?string $signingKey = null)
     {
@@ -196,6 +211,95 @@ final class CacheValueSerializer
             throw new CacheSerializationException('Failed to decode signed cache value.');
         }
 
-        return unserialize($raw);
+        // A class renamed or removed since the entry was written would come back as
+        // __PHP_Incomplete_Class: a value nobody can use, handed out as a hit.
+        // PHP calls unserialize_callback_func for every class the autoloader could
+        // not load, at any depth, inside private properties and SPL containers
+        // alike; refuseMissingClass() throws there, unserialize() stops, and the
+        // store's catch makes the entry a miss. No walk over the value afterwards.
+        //
+        // The setting is process-wide, and unserialize() CAN yield: a cached class's
+        // __wakeup or __unserialize doing hooked IO runs inside it. So the setting is
+        // taken on the first read in flight and given back on the last (two
+        // overlapping reads restoring in the wrong order left it set for good), and
+        // the callback refuses only for a coroutine that is inside one of these reads.
+        if (self::$readsInFlight++ === 0) {
+            $previous = ini_set('unserialize_callback_func', self::class . '::refuseMissingClass');
+            self::$previousCallback = is_string($previous) ? $previous : '';
+        }
+        self::addReadDepth(1);
+        try {
+            return unserialize($raw);
+        } finally {
+            self::addReadDepth(-1);
+            if (--self::$readsInFlight === 0) {
+                ini_set('unserialize_callback_func', self::$previousCallback);
+                self::$previousCallback = '';
+            }
+        }
+    }
+
+    /**
+     * @internal the unserialize_callback_func of decode(); public only so PHP can call it.
+     * @throws CacheSerializationException when called inside a cache read: the class does not load
+     */
+    public static function refuseMissingClass(string $class): void
+    {
+        // A callback the application set first (a class loader of its own) gets its
+        // chance before anything is refused, in a cache read or not.
+        $previous = self::$previousCallback;
+        if ($previous !== '' && $previous !== self::class . '::refuseMissingClass' && is_callable($previous)) {
+            $previous($class);
+            if (class_exists($class, false)) {
+                return;
+            }
+        }
+        // Someone else's unserialize() while a cache read is in flight: PHP goes on
+        // to build __PHP_Incomplete_Class as it would have (with its own warning
+        // that the callback did not define the class).
+        if (self::readDepth() === 0) {
+            return;
+        }
+        // Said once per class per worker, not per read.
+        if (!isset(self::$warnedMissing[$class])) {
+            self::$warnedMissing[$class] = true;
+            StaticLoggerBridge::warning('cache', 'A cached value holds an object of a class that no longer loads; such entries are a miss', ['class' => $class]);
+        }
+
+        throw new CacheSerializationException(sprintf('Cached value holds an object of class %s, which no longer loads.', $class));
+    }
+
+    /** How many signed reads the current coroutine (or, outside one, the process) is inside. */
+    private static function readDepth(): int
+    {
+        $context = self::coroutineContext();
+        if ($context === null) {
+            return self::$readsOutsideCoroutines;
+        }
+        $depth = $context[self::CONTEXT_KEY] ?? 0;
+
+        return is_int($depth) ? $depth : 0;
+    }
+
+    private static function addReadDepth(int $delta): void
+    {
+        $context = self::coroutineContext();
+        if ($context === null) {
+            self::$readsOutsideCoroutines += $delta;
+
+            return;
+        }
+        $context[self::CONTEXT_KEY] = self::readDepth() + $delta;
+    }
+
+    /** @return \ArrayAccess<string, mixed>|null the current coroutine's context, or null outside a coroutine */
+    private static function coroutineContext(): ?\ArrayAccess
+    {
+        if (!class_exists(\Swoole\Coroutine::class, false) || \Swoole\Coroutine::getCid() < 0) {
+            return null;
+        }
+        $context = \Swoole\Coroutine::getContext();
+
+        return $context instanceof \ArrayAccess ? $context : null;
     }
 }
