@@ -25,6 +25,15 @@ final class CacheValueSerializer
     /** @var array<string, true> classes already reported missing in this worker */
     private static array $warnedMissing = [];
 
+    /** Signed reads inside unserialize() right now, across coroutines of this worker. */
+    private static int $readsInFlight = 0;
+
+    /** The unserialize_callback_func that was set before the first read in flight. */
+    private static string $previousCallback = '';
+
+    /** @var array<int, int> coroutine id => its reads in flight */
+    private static array $readers = [];
+
     public function __construct(?string $signingKey = null)
     {
         if ($signingKey !== null) {
@@ -206,22 +215,48 @@ final class CacheValueSerializer
         // not load, at any depth, inside private properties and SPL containers
         // alike; refuseMissingClass() throws there, unserialize() stops, and the
         // store's catch makes the entry a miss. No walk over the value afterwards.
-        // ini_set is process-wide, and unserialize() runs without yielding, so no
-        // other coroutine reads the setting while it is ours.
-        $previous = ini_set('unserialize_callback_func', self::class . '::refuseMissingClass');
+        //
+        // The setting is process-wide, and unserialize() CAN yield: a cached class's
+        // __wakeup or __unserialize doing hooked IO runs inside it. So the setting is
+        // taken on the first read in flight and given back on the last (two
+        // overlapping reads restoring in the wrong order left it set for good), and
+        // the callback refuses only for a coroutine that is inside one of these reads.
+        $cid = self::coroutineId();
+        if (self::$readsInFlight++ === 0) {
+            $previous = ini_set('unserialize_callback_func', self::class . '::refuseMissingClass');
+            self::$previousCallback = is_string($previous) ? $previous : '';
+        }
+        self::$readers[$cid] = (self::$readers[$cid] ?? 0) + 1;
         try {
             return unserialize($raw);
         } finally {
-            ini_set('unserialize_callback_func', is_string($previous) ? $previous : '');
+            if (--self::$readers[$cid] === 0) {
+                unset(self::$readers[$cid]);
+            }
+            if (--self::$readsInFlight === 0) {
+                ini_set('unserialize_callback_func', self::$previousCallback);
+                self::$previousCallback = '';
+            }
         }
     }
 
     /**
      * @internal the unserialize_callback_func of decode(); public only so PHP can call it.
-     * @throws CacheSerializationException always: the class does not load
+     * @throws CacheSerializationException when called inside a cache read: the class does not load
      */
-    public static function refuseMissingClass(string $class): never
+    public static function refuseMissingClass(string $class): void
     {
+        // Someone else's unserialize() while a cache read is in flight: behave as if
+        // the setting were still theirs. A previous callback runs; with none, PHP
+        // goes on to build __PHP_Incomplete_Class as it would have.
+        if (!isset(self::$readers[self::coroutineId()])) {
+            $previous = self::$previousCallback;
+            if ($previous !== '' && is_callable($previous)) {
+                $previous($class);
+            }
+
+            return;
+        }
         // Said once per class per worker, not per read.
         if (!isset(self::$warnedMissing[$class])) {
             self::$warnedMissing[$class] = true;
@@ -229,5 +264,12 @@ final class CacheValueSerializer
         }
 
         throw new CacheSerializationException(sprintf('Cached value holds an object of class %s, which no longer loads.', $class));
+    }
+
+    private static function coroutineId(): int
+    {
+        $cid = class_exists(\Swoole\Coroutine::class, false) ? \Swoole\Coroutine::getCid() : -1;
+
+        return is_int($cid) ? $cid : -1;
     }
 }

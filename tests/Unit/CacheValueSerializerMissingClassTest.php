@@ -177,6 +177,51 @@ final class CacheValueSerializerMissingClassTest extends TestCase
         self::assertSame($before, ini_get('unserialize_callback_func'));
     }
 
+    /**
+     * unserialize() yields when a cached class's __wakeup does hooked IO. Two overlapping
+     * reads used to restore the setting in the wrong order and leave it set for good, and
+     * someone else's unserialize() during the yield got the cache's exception.
+     */
+    #[Test]
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    public function overlapping_reads_in_coroutines_give_the_setting_back_and_leave_others_alone(): void
+    {
+        // ext-swoole is a hard requirement of semitexa/core, which this package requires.
+        \Swoole\Runtime::enableCoroutine(SWOOLE_HOOK_ALL);
+        $serializer = new CacheValueSerializer(signingKey: self::KEY);
+        $raw = $this->entryHolding(serialize(new SleepyWakeup()));
+        $missing = $this->entryHolding('O:17:"Gone\\RemovedValue":0:{}');
+        $seen = [];
+
+        \Swoole\Coroutine\run(function () use ($serializer, $raw, $missing, &$seen): void {
+            \Swoole\Coroutine::create(function () use ($serializer, $raw, &$seen): void {
+                $seen['a'] = get_debug_type($serializer->decode($raw)->value);
+            });
+            \Swoole\Coroutine::create(function () use ($serializer, $raw, &$seen): void {
+                usleep(10000);
+                $seen['b'] = get_debug_type($serializer->decode($raw)->value);
+            });
+            \Swoole\Coroutine::create(function () use ($serializer, $missing, &$seen): void {
+                usleep(20000);
+                // Another coroutine's own unserialize() while both reads are in flight.
+                $seen['foreign'] = get_debug_type(@unserialize('O:17:"Gone\\RemovedValue":0:{}'));
+                try {
+                    $serializer->decode($missing);
+                    $seen['cache_miss'] = 'hit';
+                } catch (CacheSerializationException) {
+                    $seen['cache_miss'] = 'miss';
+                }
+            });
+        });
+        \Swoole\Runtime::enableCoroutine(0);
+
+        self::assertSame(SleepyWakeup::class, $seen['a'] ?? null);
+        self::assertSame(SleepyWakeup::class, $seen['b'] ?? null);
+        self::assertSame('__PHP_Incomplete_Class', $seen['foreign'] ?? null, 'not the cache\'s exception');
+        self::assertSame('miss', $seen['cache_miss'] ?? null);
+        self::assertSame('', ini_get('unserialize_callback_func'), 'the setting is given back once the last read ends');
+    }
+
     #[Test]
     public function each_missing_class_is_reported_once_per_worker(): void
     {
@@ -249,5 +294,17 @@ final class MissingClassArrayObject extends \ArrayObject
     public function extra(): mixed
     {
         return $this->extra;
+    }
+}
+
+/** A cached class whose __wakeup does hooked IO: under Swoole hooks the read yields inside unserialize(). */
+final class SleepyWakeup
+{
+    public int $woken = 0;
+
+    public function __wakeup(): void
+    {
+        usleep(50000);
+        $this->woken++;
     }
 }
