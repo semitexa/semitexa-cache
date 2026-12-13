@@ -20,6 +20,36 @@ final class CacheValueSerializerMissingClassTest extends TestCase
 {
     private const KEY = 'test-signing-key';
 
+    /** @var array<string, true> */
+    private array $warnedBefore = [];
+
+    protected function setUp(): void
+    {
+        $this->warnedBefore = self::warnedNow();
+    }
+
+    protected function tearDown(): void
+    {
+        self::warned()->setValue(null, $this->warnedBefore);
+    }
+
+    /** @return array<string, true> */
+    private static function warnedNow(): array
+    {
+        $value = self::warned()->getValue();
+        $out = [];
+        foreach (is_array($value) ? $value : [] as $class => $_) {
+            $out[(string) $class] = true;
+        }
+
+        return $out;
+    }
+
+    private static function warned(): \ReflectionProperty
+    {
+        return new \ReflectionProperty(CacheValueSerializer::class, 'warnedMissing');
+    }
+
     #[Test]
     public function an_object_of_a_class_that_no_longer_loads_is_undecodable(): void
     {
@@ -105,9 +135,9 @@ final class CacheValueSerializerMissingClassTest extends TestCase
         (new CacheValueSerializer(signingKey: self::KEY))->decode($this->entryHolding($serialized));
     }
 
-    /** Two references to itself double the walk at every level: the inspection budget ends it. */
+    /** Nothing walks the value afterwards: a graph of shared references decodes as fast as unserialize() reads it. */
     #[Test]
-    public function an_array_referencing_itself_twice_ends_within_the_budget(): void
+    public function an_array_referencing_itself_twice_decodes_without_a_walk(): void
     {
         $value = [];
         $value[0] = &$value;
@@ -116,13 +146,48 @@ final class CacheValueSerializerMissingClassTest extends TestCase
         $raw = $serializer->encode(new CacheEntry(value: [new \stdClass(), $value], createdAtEpoch: time(), ttlSeconds: 60, format: 'php', tags: new TagSet([])));
 
         $started = microtime(true);
+        $decoded = $serializer->decode($raw)->value;
+        self::assertLessThan(1.0, microtime(true) - $started);
+        self::assertIsArray($decoded);
+        self::assertInstanceOf(\stdClass::class, $decoded[0]);
+    }
+
+    /** A private property of an ArrayObject subclass is out of both the array cast and getArrayCopy(). */
+    #[Test]
+    public function a_missing_class_in_a_private_property_of_an_array_object_subclass_is_found(): void
+    {
+        $serialized = str_replace('s:11:"PLACEHOLDER";', 'O:17:"Gone\\RemovedValue":0:{}', serialize(new MissingClassArrayObject('PLACEHOLDER')));
+
+        $this->expectException(CacheSerializationException::class);
+        (new CacheValueSerializer(signingKey: self::KEY))->decode($this->entryHolding($serialized));
+    }
+
+    /** The setting is the process's: decode() puts it back whether the read succeeds or not. */
+    #[Test]
+    public function the_unserialize_callback_setting_is_restored_after_each_decode(): void
+    {
+        $before = ini_get('unserialize_callback_func');
+        $serializer = new CacheValueSerializer(signingKey: self::KEY);
+        $serializer->decode($this->entryHolding(serialize(new \stdClass())));
+        self::assertSame($before, ini_get('unserialize_callback_func'));
         try {
-            $serializer->decode($raw);
-            self::fail('a graph it cannot finish inspecting is undecodable');
-        } catch (CacheSerializationException $e) {
-            self::assertStringContainsString('too deep or too large', $e->getMessage());
+            $serializer->decode($this->entryHolding('O:17:"Gone\\RemovedValue":0:{}'));
+        } catch (CacheSerializationException) {
         }
-        self::assertLessThan(10.0, microtime(true) - $started);
+        self::assertSame($before, ini_get('unserialize_callback_func'));
+    }
+
+    #[Test]
+    public function each_missing_class_is_reported_once_per_worker(): void
+    {
+        $serializer = new CacheValueSerializer(signingKey: self::KEY);
+        for ($i = 0; $i < 2; $i++) {
+            try {
+                $serializer->decode($this->entryHolding('O:17:"Gone\\RemovedValue":0:{}'));
+            } catch (CacheSerializationException) {
+            }
+        }
+        self::assertSame(['Gone\\RemovedValue' => true], array_diff_key(self::warnedNow(), $this->warnedBefore));
     }
 
     #[Test]
@@ -166,5 +231,23 @@ final class MissingClassHolder
     public function inner(): mixed
     {
         return $this->inner;
+    }
+}
+
+/**
+ * An ArrayObject subclass whose own private property holds the object of the missing class.
+ *
+ * @extends \ArrayObject<int, int>
+ */
+final class MissingClassArrayObject extends \ArrayObject
+{
+    public function __construct(private mixed $extra)
+    {
+        parent::__construct([1]);
+    }
+
+    public function extra(): mixed
+    {
+        return $this->extra;
     }
 }
