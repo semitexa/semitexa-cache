@@ -5,6 +5,7 @@ namespace Semitexa\Cache\Application\Service;
 use Semitexa\Cache\Exception\CacheSerializationException;
 use Semitexa\Cache\Domain\Model\CacheEntry;
 use Semitexa\Cache\Domain\Model\TagSet;
+use Semitexa\Core\Log\StaticLoggerBridge;
 
 /**
  * Serializes and deserializes cache entries.
@@ -20,6 +21,9 @@ use Semitexa\Cache\Domain\Model\TagSet;
 final class CacheValueSerializer
 {
     private ?string $signingKey;
+
+    /** @var array<string, true> classes already reported missing in this worker */
+    private static array $warnedMissing = [];
 
     public function __construct(?string $signingKey = null)
     {
@@ -196,6 +200,57 @@ final class CacheValueSerializer
             throw new CacheSerializationException('Failed to decode signed cache value.');
         }
 
-        return unserialize($raw);
+        $value = unserialize($raw);
+        $missing = self::missingClass($value);
+        if ($missing !== null) {
+            // A class renamed or removed since the entry was written comes back as
+            // __PHP_Incomplete_Class: a value nobody can use, handed out as a hit.
+            // Undecodable instead, so the store's catch makes it a miss and the
+            // caller recomputes. Said once per class per worker, not per read.
+            if (!isset(self::$warnedMissing[$missing])) {
+                self::$warnedMissing[$missing] = true;
+                StaticLoggerBridge::warning('cache', 'A cached value holds an object of a class that no longer loads; such entries are a miss', ['class' => $missing]);
+            }
+
+            throw new CacheSerializationException(sprintf('Cached value holds an object of class %s, which no longer loads.', $missing));
+        }
+
+        return $value;
+    }
+
+    /**
+     * The first class in the value graph that did not load, or null.
+     *
+     * @param \SplObjectStorage<object, null>|null $seen
+     */
+    private static function missingClass(mixed $value, ?\SplObjectStorage $seen = null, int $depth = 0): ?string
+    {
+        if ($depth > 512) {
+            return null;
+        }
+        if ($value instanceof \__PHP_Incomplete_Class) {
+            $name = ((array) $value)['__PHP_Incomplete_Class_Name'] ?? null;
+
+            return is_string($name) ? $name : '(unknown)';
+        }
+        if (is_object($value)) {
+            $seen ??= new \SplObjectStorage();
+            if ($seen->contains($value)) {
+                return null;
+            }
+            $seen->attach($value);
+            // The array cast reaches private and protected properties too.
+            $value = (array) $value;
+        }
+        if (is_array($value)) {
+            foreach ($value as $item) {
+                $missing = self::missingClass($item, $seen, $depth + 1);
+                if ($missing !== null) {
+                    return $missing;
+                }
+            }
+        }
+
+        return null;
     }
 }

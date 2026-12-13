@@ -5,6 +5,12 @@ Changes to `semitexa/cache` that a consuming application can notice. Sections ar
 next release tag. This file is machine-read by `update:changelog` and the OS
 "What's new" surface — keep entries short and operator-facing.
 
+## Unreleased
+
+### Fixed
+
+- A cached object of a class renamed or removed since the entry was written is a miss, and the caller recomputes it. Before, it came back as a hit holding `__PHP_Incomplete_Class`. The check walks the whole value, private properties included. Each missing class is logged once per worker as a warning on the `cache` channel.
+
 ## 2026.12.10.1734 — 2026-12-10
 
 ### Security
