@@ -112,6 +112,17 @@ final class CacheManager implements CacheManagerInterface
         return $manager;
     }
 
+    /**
+     * The store lives in this process only (the array driver): a CLI command
+     * clearing it changes nothing in the server's workers.
+     */
+    public function storeIsPerProcess(): bool
+    {
+        $this->boot();
+
+        return $this->store instanceof ArrayCacheStore;
+    }
+
     public function get(string $key, mixed $default = null): mixed
     {
         $this->boot();
